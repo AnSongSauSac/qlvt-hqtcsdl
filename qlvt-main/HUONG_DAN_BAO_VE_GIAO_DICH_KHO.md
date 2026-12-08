@@ -45,33 +45,37 @@ Giao diện HTML/JS  ──►  Python Service (Flask + pyodbc)  ──►  SQL 
 
 ### B. Phiếu nhập kho (`PhieuNhap` – `CTPN`)
 - **Truy vấn (4 SP):** `SP_DanhSachPhieuNhap`, `SP_ChiTietPhieuNhap`, `SP_DSChiTietPN`, `SP_HanMucNhapVatTu`.
-- **Ghi dữ liệu & Bắt lỗi (6 SP):**
+- **Ghi dữ liệu & Bắt lỗi (7 SP):**
   - `SP_ThemPhieuNhap`: chặn trùng `MAPN`, ĐĐH không tồn tại / chưa có chi tiết / **đã nhập đủ**, `NGAY > GETDATE()`, **`NGAY < DatHang.NGAY`**, nhân viên nghỉ việc.
   - `SP_SuaPhieuNhap`: chặn phiếu không tồn tại, `NGAY > GETDATE()`, **`NGAY < DatHang.NGAY`**.
-  - `SP_XoaPhieuNhap`: chặn nếu bất kỳ vật tư nào trong phiếu có **`Vattu.Soluongton < CTPN.SOLUONG`** (do hàng đã xuất); xóa `CTPN` + `PhieuNhap` trong 1 `TRANSACTION`.
+  - `SP_XoaPhieuNhap`: chặn nếu phiếu **đang có mặt hàng chi tiết (`CTPN`)** — buộc phải xóa từng dòng `CTPN` trước (mỗi dòng xóa tự kiểm tra `Soluongton >= SOLUONG`), chỉ cho xóa khi phiếu đã rỗng.
   - `SP_ThemCTPN`: chặn phiếu không tồn tại, `SOLUONG/DONGIA <= 0`, vật tư không thuộc `CTDDH`, trùng `(MAPN, MAVT)`, **vượt hạn mức `@SLDat - @DaNhap`**.
   - `SP_SuaCTPN`: chặn vượt hạn mức qua nhiều phiếu (**loại trừ phiếu đang sửa `MAPN <> @Code`**), và chặn **giảm SL nhập gây âm kho** (`@TonHienTai < @OldSL - @SOLUONG`).
   - `SP_XoaCTPN`: chặn **xóa dòng nhập gây âm kho** (`@TonHienTai < @OldSL`).
+  - **`SP_NhapToanBoTuDDH`** *(sao chép tự động theo tập hợp)*: gom toàn bộ mặt hàng còn thiếu (`SLConLai = SLDat - SLDaNhap > 0`) của đơn đặt hàng tương ứng vào biến bảng `@HangConThieu`, sau đó chạy `UPDATE CTPN` (cộng dồn dòng đã có) + `INSERT INTO CTPN ... SELECT` (thêm các dòng chưa có) trong **1 `TRANSACTION` duy nhất**. Kích hoạt Trigger đa dòng `TRG_CTPN_CapNhatTonKho` cộng tồn kho một lần cho cả 50–100 mặt hàng, trả về `SoMatHang, TongSoLuong` và hỗ trợ **Hoàn tác (Undo)**.
 
 ### C. Phiếu xuất kho (`PhieuXuat` – `CTPX`)
 - **Truy vấn (3 SP):** `SP_DanhSachPhieuXuat`, `SP_ChiTietPhieuXuat`, `SP_DSChiTietPX`.
-- **Ghi dữ liệu & Bắt lỗi (6 SP):**
+- **Ghi dữ liệu & Bắt lỗi (7 SP):**
   - `SP_ThemPhieuXuat`: chặn trùng `MAPX`, `HOTENKH` rỗng / `< 2` ký tự / không có chữ cái (chặn nhập toàn số `123456`) / chứa ký tự lạ, `NGAY > GETDATE()`, nhân viên nghỉ việc.
   - `SP_SuaPhieuXuat`: chặn phiếu không tồn tại, `HOTENKH` không hợp lệ (rỗng / toàn số / ký tự lạ), `NGAY > GETDATE()`.
-  - `SP_XoaPhieuXuat`: xóa `CTPX` (Trigger tự hoàn tồn) + xóa `PhieuXuat` trong 1 `TRANSACTION`.
+  - `SP_XoaPhieuXuat`: chặn nếu phiếu **đang có mặt hàng chi tiết (`CTPX`)** — buộc phải xóa từng dòng `CTPX` trước (mỗi dòng xóa Trigger tự hoàn tồn kho), chỉ cho xóa khi phiếu đã rỗng.
   - `SP_ThemCTPX`: chặn phiếu/VT không tồn tại, `SOLUONG/DONGIA <= 0`, trùng `(MAPX, MAVT)`, **`SOLUONG > Vattu.Soluongton`**.
   - `SP_SuaCTPX`: chặn dòng không tồn tại, `SOLUONG/DONGIA <= 0`, **`SOLUONG > (Vattu.Soluongton + @OldSL)`**.
   - `SP_XoaCTPX`: chặn dòng không tồn tại; xóa `CTPX` trong 1 `TRANSACTION` (Trigger tự hoàn tồn).
+  - **`SP_XuatNhieuMatHang`** *(xuất nhanh hàng loạt bằng `OPENJSON`)*: nhận danh sách nhiều mặt hàng dạng JSON (`@DanhSachJSON`), tách bằng `OPENJSON`, gộp mã vật tư trùng, kiểm tra hợp lệ và kiểm tra **toàn bộ tồn kho** trước khi chạy `UPDATE CTPX` + `INSERT INTO CTPX ... SELECT` trong **1 `TRANSACTION` duy nhất** (ACID: nếu 1 mặt hàng thiếu tồn thì `ROLLBACK` cả lô, không xuất nửa vời). Kích hoạt Trigger đa dòng `TRG_CTPX_CapNhatTonKho` và hỗ trợ **Hoàn tác (Undo)**.
 
 ---
 
-## 4. Bộ 5 câu thầy hay hỏi xoáy & Cách trả lời ngắn gọn
+## 4. Bộ 6 câu thầy hay hỏi xoáy & Cách trả lời ngắn gọn
 
 1. **Hỏi: Một đơn đặt hàng có nhiều phiếu nhập, làm sao đảm bảo tổng số lượng nhập không vượt số lượng đặt?**
    - **Trả lời:** Khi thêm (`SP_ThemCTPN`), em tính tổng `SUM(CTPN.SOLUONG)` của tất cả các `PhieuNhap` có cùng `MasoDDH` cho vật tư đó, rồi so `SL nhập mới <= SL đặt - TongDaNhap`. Khi sửa (`SP_SuaCTPN`), em loại trừ chính phiếu đang sửa (`MAPN <> @Code`) để ra `@DaNhapKhac` rồi kiểm tra `SL mới <= SL đặt - @DaNhapKhac`. Ngoài ra Trigger `TRG_CTPN_CapNhatTonKho` cũng kiểm tra lại lần cuối.
 
-2. **Hỏi: Nếu hàng đã nhập vào rồi đem đi xuất hết, giờ nhân viên quay lại XÓA hoặc GIẢM phiếu nhập thì sao?**
-   - **Trả lời:** Nếu cho xóa/giảm thì `Vattu.Soluongton` sẽ bị âm (vô lý về mặt kho). Vì vậy cả `SP_XoaPhieuNhap`, `SP_XoaCTPN`, `SP_SuaCTPN` lẫn Trigger `TRG_CTPN_CapNhatTonKho` đều kiểm tra trước: nếu `Soluongton` hiện tại `<` lượng cần trừ lại thì báo lỗi tiếng Việt rõ tồn hiện tại / lượng cần trừ và `ROLLBACK`.
+2. **Hỏi: Khi nào được phép xóa Phiếu nhập / Phiếu xuất, và nếu hàng nhập vào rồi đem đi xuất hết thì sao?**
+   - **Trả lời:** Em áp dụng quy tắc toàn vẹn cha–con chặt chẽ: **chỉ cho phép xóa đầu phiếu (`PhieuNhap`, `PhieuXuat`) khi phiếu đã rỗng (chưa có dòng `CTPN`/`CTPX`)** để tránh nhân viên bấm nhầm xóa cả phiếu lớn. Muốn xóa phiếu đã ghi hàng, nhân viên phải xóa hết từng dòng chi tiết trước:
+     - Khi xóa/giảm dòng `CTPN` (`SP_XoaCTPN`, `SP_SuaCTPN`, Trigger `TRG_CTPN_CapNhatTonKho`), DB luôn kiểm tra `Soluongton >= lượng cần trừ lại`; nếu hàng đã đem đi xuất kho khiến tồn không đủ thì **chặn lại ngay** (không bao giờ để tồn kho âm).
+     - Khi xóa dòng `CTPX` (`SP_XoaCTPX`, Trigger `TRG_CTPX_CapNhatTonKho`), tồn kho tự động cộng hoàn trả lại. Khi hết dòng chi tiết mới xóa được đầu phiếu.
 
 3. **Hỏi: Tại sao trong Trigger lại dùng biến bảng `@BienDongTon` với `inserted` và `deleted` thay vì lấy 1 biến `@SL`?**
    - **Trả lời:** Vì trong SQL Server, 1 câu lệnh `UPDATE` hoặc `DELETE` (ví dụ `DELETE FROM CTPN WHERE MAPN = @MAPN` khi xóa cả phiếu) có thể tác động **nhiều dòng cùng lúc**. Dùng bảng ảo `inserted` / `deleted` gom nhóm theo `MAVT` đảm bảo Trigger xử lý đúng cho mọi trường hợp 1 dòng hay nhiều dòng.
@@ -86,3 +90,6 @@ Giao diện HTML/JS  ──►  Python Service (Flask + pyodbc)  ──►  SQL 
      3. *Biến đổi tương đương* (`MasoDDH = @MasoDDH AND (@MAVT IS NULL OR MAVT = @MAVT)`).
      4. *Thứ tự điều kiện `AND`/`OR`* (`@Kw = N''` đặt đầu `OR`, điều kiện khóa chính đặt đầu `AND`).
      5. *Index sắp thứ tự trước + `WITH (INDEX = ...)`* (`PK_DatHang`, `IX_DatHang_NGAY`, `IX_PhieuNhap_MasoDDH`, `PK_CTPN`, `PK_CTPX`, `PK_Vattu`...).
+
+6. **Hỏi: Nếu một đơn đặt hàng có 50–100 vật tư, sao chép tự động vào phiếu nhập hay xuất nhiều mặt hàng cùng lúc xử lý thế nào để nhanh và không bị lỗi giữa chừng?**
+   - **Trả lời:** Em **không** chạy vòng lặp gọi 100 lệnh `INSERT` từ Python (sẽ gây 100 round-trip mạng và dễ bị ghi nửa vời nếu lỗi dòng thứ 50). Thay vào đó em xử lý **theo tập hợp (Set-based)** ngay trong SQL Server bằng 2 SP `SP_NhapToanBoTuDDH` (`INSERT INTO CTPN ... SELECT` từ hàng còn thiếu của `CTDDH`) và `SP_XuatNhieuMatHang` (truyền mảng JSON và bung bằng `OPENJSON`, rồi `INSERT/UPDATE` 1 lần). Toàn bộ nằm trong **1 `BEGIN TRANSACTION` duy nhất** (ACID — lỗi 1 dòng là `ROLLBACK` cả lô), và tận dụng luôn 2 Trigger đa dòng `@BienDongTon` để cập nhật tồn kho chính xác cho toàn bộ 50–100 vật tư chỉ trong 1 lần bắn Trigger.

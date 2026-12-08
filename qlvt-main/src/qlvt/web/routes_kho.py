@@ -354,6 +354,24 @@ def register_kho_routes(app: Flask) -> None:
             flash(f"Không thể ghi mặt hàng vào phiếu nhập: {format_db_error(exc)}", "error")
         return redirect(url_for("phieu_nhap_page", select=mapn))
 
+    @app.route("/phieu-nhap/<mapn>/import-all", methods=["POST"])
+    @login_required
+    def phieu_nhap_import_all(mapn: str) -> Any:
+        """Sao chép tự động toàn bộ hàng còn thiếu từ Đơn đặt hàng vào Phiếu nhập trong 1 giao tác."""
+        try:
+            so_mat_hang, tong_so_luong = phieu_nhap_service.import_all_remaining(
+                mapn,
+                current_manv=auth_service.current_user.manv,
+                is_admin=auth_service.current_user.is_admin,
+            )
+            flash(
+                f"Đã sao chép tự động {so_mat_hang} mặt hàng (tổng SL: {tong_so_luong:,}) vào phiếu nhập '{mapn}'. Tồn kho đã tự động cộng thêm!",
+                "success",
+            )
+        except Exception as exc:
+            flash(f"Không thể sao chép toàn bộ hàng vào phiếu nhập: {format_db_error(exc)}", "error")
+        return redirect(url_for("phieu_nhap_page", select=mapn))
+
     @app.route("/phieu-nhap/<mapn>/update-detail/<mavt>", methods=["POST"])
     @login_required
     def phieu_nhap_update_detail(mapn: str, mavt: str) -> Any:
@@ -431,6 +449,15 @@ def register_kho_routes(app: Flask) -> None:
             if selected_export
             else (False, None)
         )
+        can_delete_export, delete_lock_reason = (
+            phieu_xuat_service.check_delete_permission(
+                selected_export,
+                current_manv=auth_service.current_user.manv,
+                is_admin=auth_service.current_user.is_admin,
+            )
+            if selected_export
+            else (False, None)
+        )
 
         all_materials = vat_tu_service.list_all()
         existing_map = {ct["MAVT"]: ct for ct in details}
@@ -439,6 +466,15 @@ def register_kho_routes(app: Flask) -> None:
             {**vt, "SoLuongDaXuat": existing_map[vt["MAVT"]]["SOLUONG"]}
             for vt in all_materials
             if vt["MAVT"] in existing_map
+        ]
+        in_stock_materials = [
+            {
+                **vt,
+                "SoLuongDaXuat": existing_map[vt["MAVT"]]["SOLUONG"] if vt["MAVT"] in existing_map else 0,
+                "DonGiaGoiY": existing_map[vt["MAVT"]]["DONGIA"] if vt["MAVT"] in existing_map else 100000,
+            }
+            for vt in all_materials
+            if int(vt.get("Soluongton") or 0) > 0
         ]
 
         return render_template(
@@ -450,9 +486,12 @@ def register_kho_routes(app: Flask) -> None:
             details=details,
             can_modify=can_modify,
             lock_reason=lock_reason,
+            can_delete_export=can_delete_export,
+            delete_lock_reason=delete_lock_reason,
             suggested_mapx=next_code(all_exports, "MAPX", "PX", 6),
             unadded_materials=unadded_materials,
             added_materials=added_materials,
+            in_stock_materials=in_stock_materials,
             keyword=keyword,
             today=str(date.today()),
             can_undo=phieu_xuat_service.can_undo,
@@ -509,7 +548,7 @@ def register_kho_routes(app: Flask) -> None:
                 current_manv=auth_service.current_user.manv,
                 is_admin=auth_service.current_user.is_admin,
             )
-            flash(f"Đã xóa Phiếu xuất '{mapx}' (tồn kho các mặt hàng trong phiếu đã được hoàn trả).", "success")
+            flash(f"Đã xóa Phiếu xuất '{mapx}'.", "success")
         except Exception as exc:
             flash(f"Không thể xóa phiếu xuất: {format_db_error(exc)}", "error")
             return redirect(url_for("phieu_xuat_page", select=mapx))
@@ -543,6 +582,38 @@ def register_kho_routes(app: Flask) -> None:
                 )
         except Exception as exc:
             flash(f"Không thể ghi mặt hàng vào phiếu xuất: {format_db_error(exc)}", "error")
+        return redirect(url_for("phieu_xuat_page", select=mapx))
+
+    @app.route("/phieu-xuat/<mapx>/add-details-bulk", methods=["POST"])
+    @login_required
+    def phieu_xuat_add_details_bulk(mapx: str) -> Any:
+        """Xuất nhanh nhiều mặt hàng cùng lúc vào phiếu xuất (`CTPX`) trong 1 giao tác."""
+        selected_mavts = request.form.getlist("selected_mavt")
+        items = []
+        for mavt in selected_mavts:
+            code = mavt.strip().upper()
+            if not code:
+                continue
+            items.append(
+                {
+                    "mavt": code,
+                    "soluong": request.form.get(f"sl_{code}", "").strip(),
+                    "dongia": request.form.get(f"dg_{code}", "").strip(),
+                }
+            )
+        try:
+            so_mat_hang, tong_so_luong = phieu_xuat_service.add_details_bulk(
+                mapx,
+                items,
+                current_manv=auth_service.current_user.manv,
+                is_admin=auth_service.current_user.is_admin,
+            )
+            flash(
+                f"Đã xuất nhanh {so_mat_hang} mặt hàng (tổng SL: {tong_so_luong:,}) trong phiếu '{mapx}'. Tồn kho đã tự động trừ!",
+                "success",
+            )
+        except Exception as exc:
+            flash(f"Không thể xuất nhanh nhiều mặt hàng: {format_db_error(exc)}", "error")
         return redirect(url_for("phieu_xuat_page", select=mapx))
 
     @app.route("/phieu-xuat/<mapx>/update-detail/<mavt>", methods=["POST"])

@@ -8,6 +8,7 @@ Xử lý nghiệp vụ Phiếu Xuất Kho (`dbo.PhieuXuat`) và Chi Tiết Phi�
 """
 
 from datetime import date
+import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from qlvt.database import db
@@ -60,6 +61,26 @@ class PhieuXuatService(UndoMixin):
             return (
                 False,
                 f"Chỉ người lập ({export_row['HoTenNV']}) hoặc Quản trị viên mới được chỉnh sửa",
+            )
+        return True, None
+
+    def check_delete_permission(
+        self,
+        export_row: Dict[str, Any],
+        current_manv: Optional[int | str] = None,
+        is_admin: bool = True,
+    ) -> Tuple[bool, Optional[str]]:
+        """Kiểm tra nút xóa phiếu xuất trên giao diện (quyền người lập/Admin và phiếu rỗng chưa có CTPX)."""
+        can_mod, reason = self.check_modify_permission(
+            export_row, current_manv=current_manv, is_admin=is_admin
+        )
+        if not can_mod:
+            return False, reason
+        so_mh = int(export_row.get("SoMatHang") or 0)
+        if so_mh > 0 or int(export_row.get("CoTheXoaPhieu", 1)) == 0:
+            return (
+                False,
+                f"Phiếu xuất đang có {so_mh} mặt hàng chi tiết — hãy xóa hết các dòng chi tiết trước khi xóa phiếu",
             )
         return True, None
 
@@ -148,31 +169,17 @@ class PhieuXuatService(UndoMixin):
         current_manv: Optional[int | str] = None,
         is_admin: bool = True,
     ) -> None:
-        """Gọi `dbo.SP_XoaPhieuXuat` xóa phiếu xuất trong 1 giao tác (Trigger tự hoàn trả tồn kho)."""
+        """Gọi `dbo.SP_XoaPhieuXuat` xóa đầu phiếu xuất rỗng (DB tự chặn nếu vẫn còn dòng CTPX)."""
         code = (mapx or "").strip().upper()
         old_px = self.ensure_modifiable(code, current_manv=current_manv, is_admin=is_admin)
-        old_details = self.list_details(code)
 
         db.execute("EXEC dbo.SP_XoaPhieuXuat @MAPX = ?", (code,))
 
-        restore_steps: List[Tuple[str, Tuple[Any, ...]]] = [
-            (
-                "EXEC dbo.SP_ThemPhieuXuat @MAPX = ?, @NGAY = ?, @HOTENKH = ?, @MANV = ?",
-                (code, old_px["NGAY"], old_px["HOTENKH"], int(old_px["MANV"])),
-            )
-        ]
-        for ct in old_details:
-            restore_steps.append(
-                (
-                    "EXEC dbo.SP_ThemCTPX @MAPX = ?, @MAVT = ?, @SOLUONG = ?, @DONGIA = ?",
-                    (code, ct["MAVT"], int(ct["SOLUONG"]), float(ct["DONGIA"])),
-                )
-            )
-
         self.undo_stack.append(
             UndoAction(
+                sql="EXEC dbo.SP_ThemPhieuXuat @MAPX = ?, @NGAY = ?, @HOTENKH = ?, @MANV = ?",
+                params=(code, old_px["NGAY"], old_px["HOTENKH"], int(old_px["MANV"])),
                 description=f"Khôi phục phiếu xuất đã xóa '{code}' ({old_px['HOTENKH']})",
-                steps=restore_steps,
                 target_id=code,
             )
         )
@@ -298,6 +305,76 @@ class PhieuXuatService(UndoMixin):
                     target_id=px_code,
                 )
             )
+
+    def add_details_bulk(
+        self,
+        mapx: str,
+        items: List[Dict[str, Any]],
+        current_manv: Optional[int | str] = None,
+        is_admin: bool = True,
+    ) -> Tuple[int, int]:
+        """
+        Gọi `dbo.SP_XuatNhieuMatHang` ghi đồng loạt nhiều mặt hàng vào phiếu xuất
+        trong 1 Giao tác duy nhất (OPENJSON + Multi-row Trigger trừ tồn kho)
+        và lưu 1 bước Hoàn tác (Undo) cho toàn bộ lô xuất.
+        """
+        px_code = (mapx or "").strip().upper()
+        self.ensure_modifiable(px_code, current_manv=current_manv, is_admin=is_admin)
+
+        if not items:
+            raise ValueError("Vui lòng chọn ít nhất một mặt hàng để xuất kho!")
+
+        normalized_items: List[Dict[str, Any]] = []
+        for raw in items:
+            vt_code = str(raw.get("mavt") or "").strip().upper()
+            sl = parse_positive_int(raw.get("soluong"), f"Số lượng xuất ({vt_code})")
+            dg = parse_money(raw.get("dongia"), f"Đơn giá xuất ({vt_code})")
+            normalized_items.append({"MAVT": vt_code, "SOLUONG": sl, "DONGIA": dg})
+
+        old_details_map = {
+            str(ct["MAVT"]).strip().upper(): ct for ct in self.list_details(px_code)
+        }
+        payload_json = json.dumps(normalized_items, ensure_ascii=False)
+
+        with db.session(autocommit=False) as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "EXEC dbo.SP_XuatNhieuMatHang @MAPX = ?, @DanhSachJSON = ?",
+                (px_code, payload_json),
+            )
+            row = cur.fetchone()
+            so_mat_hang = int(row[0]) if row else len(normalized_items)
+            tong_so_luong = int(row[1]) if row else sum(int(i["SOLUONG"]) for i in normalized_items)
+
+        seen_vts = list(dict.fromkeys(i["MAVT"] for i in normalized_items))
+        undo_steps: List[Tuple[str, Tuple[Any, ...]]] = []
+        for vt_code in seen_vts:
+            if vt_code in old_details_map:
+                old_ct = old_details_map[vt_code]
+                undo_steps.append(
+                    (
+                        "EXEC dbo.SP_SuaCTPX @MAPX = ?, @MAVT = ?, @SOLUONG = ?, @DONGIA = ?",
+                        (px_code, vt_code, int(old_ct["SOLUONG"]), float(old_ct["DONGIA"])),
+                    )
+                )
+            else:
+                undo_steps.append(
+                    (
+                        "EXEC dbo.SP_XoaCTPX @MAPX = ?, @MAVT = ?",
+                        (px_code, vt_code),
+                    )
+                )
+
+        if undo_steps:
+            self.undo_stack.append(
+                UndoAction(
+                    description=f"Hoàn tác xuất nhanh {so_mat_hang} mặt hàng trong phiếu '{px_code}'",
+                    steps=undo_steps,
+                    target_id=px_code,
+                )
+            )
+
+        return so_mat_hang, tong_so_luong
 
 
 phieu_xuat_service = PhieuXuatService()

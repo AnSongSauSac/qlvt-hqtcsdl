@@ -2,6 +2,62 @@
 {% block title %}Xuất kho — Quản Lý Vật Tư{% endblock %}
 {% block page_heading %}Xuất kho vật tư{% endblock %}
 {% block content %}
+<style>
+    .bulk-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.65rem;
+        flex-wrap: wrap;
+        margin-bottom: 0.7rem;
+    }
+
+    .bulk-table-wrap {
+        max-height: 360px;
+        overflow-y: auto;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        background: #ffffff;
+    }
+
+    .bulk-table-wrap table {
+        margin: 0;
+    }
+
+    .bulk-table-wrap thead th {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        background: #f8fafc;
+    }
+
+    .bulk-table-wrap tr.bulk-row-checked td {
+        background: #f0fdfa;
+    }
+
+    .bulk-check {
+        width: 16px;
+        height: 16px;
+        accent-color: #0f766e;
+        cursor: pointer;
+    }
+
+    .bulk-error-banner {
+        display: none;
+        padding: 0.55rem 0.75rem;
+        margin-bottom: 0.65rem;
+        border-radius: 6px;
+        border: 1px solid #fecaca;
+        background: #fef2f2;
+        color: #b91c1c;
+        font-size: 0.82rem;
+        font-weight: 500;
+    }
+
+    .bulk-error-banner.show {
+        display: block;
+    }
+</style>
 <div class="page-toolbar">
     <div class="toolbar-left">
         <button type="button" class="btn btn-primary" onclick="openNewExportModal()">+ Lập phiếu xuất</button>
@@ -13,15 +69,15 @@
         {% endif %}
         <button type="button" class="btn" id="btnToolbarSave" disabled
             title="Lưu thay đổi số lượng / đơn giá mặt hàng trong phiếu xuất">Lưu</button>
-        {% if selected_export and can_modify %}
+        {% if selected_export and can_delete_export %}
         <form method="post" action="{{ url_for('phieu_xuat_delete', mapx=selected_export.MAPX) }}"
-            data-confirm="Bạn có chắc chắn muốn xóa phiếu xuất kho &quot;{{ selected_export.MAPX }}&quot; ({{ selected_export.HOTENKH }})? Tồn kho các mặt hàng trong phiếu sẽ tự động cộng hoàn trả."
+            data-confirm="Bạn có chắc chắn muốn xóa phiếu xuất kho trống &quot;{{ selected_export.MAPX }}&quot; ({{ selected_export.HOTENKH }}) không?"
             style="display:inline;">
             <button type="submit" class="btn btn-danger-ghost">Xóa phiếu</button>
         </form>
         {% else %}
         <button type="button" class="btn" disabled
-            title="{{ lock_reason or 'Chưa chọn phiếu xuất' }}">
+            title="{{ delete_lock_reason or 'Chưa chọn phiếu xuất' }}">
             Xóa phiếu
         </button>
         {% endif %}
@@ -86,7 +142,16 @@
             </div>
 
             {% if can_modify %}
-            <div style="padding: 1rem 1.25rem; background: #f8fafc; border-bottom: 1px solid #e2e8f0;">
+            <div style="padding: 0.85rem 1.25rem 1rem; background: #f8fafc; border-bottom: 1px solid #e2e8f0;">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.7rem; padding-bottom: 0.65rem; border-bottom: 1px dashed #cbd5e1;">
+                    <span style="font-size: 0.8rem; color: #475569;">
+                        Xuất lẻ từng mặt hàng bên dưới hoặc chọn nhanh nhiều vật tư cùng lúc trong 1 giao tác:
+                    </span>
+                    <button type="button" class="btn btn-sm btn-primary" onclick="openBulkExportModal()"
+                        {% if not in_stock_materials %}disabled title="Hiện không có vật tư nào còn tồn kho để xuất"{% else %}title="Chọn nhiều vật tư còn tồn kho và xuất trong 1 thao tác"{% endif %}>
+                        ⚡ Xuất nhiều mặt hàng{% if in_stock_materials %} ({{ in_stock_materials|length }} có sẵn){% endif %}
+                    </button>
+                </div>
                 <form method="post" action="{{ url_for('phieu_xuat_add_detail', mapx=selected_export.MAPX) }}"
                     style="display: grid; grid-template-columns: 2.2fr 0.9fr 1.1fr auto; gap: 0.65rem; align-items: end;">
                     <div>
@@ -240,6 +305,101 @@
                 </div>
             </form>
         </dialog>
+
+        <dialog id="bulkExportModal" class="modal" style="max-width: 780px;">
+            <form method="post" action="{{ url_for('phieu_xuat_add_details_bulk', mapx=selected_export.MAPX) }}" id="bulkExportForm" novalidate>
+                <div class="modal-header">
+                    <h3>Xuất nhanh nhiều mặt hàng — Phiếu {{ selected_export.MAPX }}</h3>
+                </div>
+                <div class="modal-body">
+                    <div class="bulk-toolbar">
+                        <input type="search" id="bulkExportFilter" placeholder="Lọc nhanh theo mã hoặc tên vật tư..."
+                            oninput="filterBulkExportRows()" style="flex: 1; min-width: 220px; max-width: 340px;">
+                        <div style="display: flex; align-items: center; gap: 0.5rem;">
+                            <span class="pill pill-gray" id="bulkSelectedBadge">Đã chọn: 0 mặt hàng</span>
+                            <button type="button" class="btn btn-sm" onclick="clearBulkExportSelection()">Bỏ chọn</button>
+                        </div>
+                    </div>
+
+                    <div id="err_bulk_export" class="bulk-error-banner"></div>
+
+                    {% if in_stock_materials %}
+                    <div class="bulk-table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th style="width: 38px; text-align: center;">
+                                        <input type="checkbox" id="bulkSelectAllVisible" class="bulk-check"
+                                            title="Chọn / bỏ chọn tất cả các dòng đang hiển thị"
+                                            onchange="toggleSelectAllVisibleBulk(this)">
+                                    </th>
+                                    <th>Mặt hàng</th>
+                                    <th>ĐVT</th>
+                                    <th class="num">Tồn kho</th>
+                                    <th class="num" style="width: 112px;">SL xuất</th>
+                                    <th class="num" style="width: 145px;">Đơn giá (đ)</th>
+                                </tr>
+                            </thead>
+                            <tbody id="bulkExportTbody">
+                                {% for vt in in_stock_materials %}
+                                <tr class="bulk-item-row"
+                                    data-mavt="{{ vt.MAVT }}"
+                                    data-name="{{ vt.TENVT }}"
+                                    data-max="{{ vt.Soluongton }}"
+                                    data-search="{{ (vt.MAVT ~ ' ' ~ vt.TENVT)|lower }}">
+                                    <td style="text-align: center;">
+                                        <input type="checkbox" class="bulk-check bulk-item-cb"
+                                            name="selected_mavt" value="{{ vt.MAVT }}"
+                                            onchange="onBulkRowToggle(this)">
+                                    </td>
+                                    <td>
+                                        <div>
+                                            <strong>{{ vt.TENVT }}</strong>
+                                            <span style="color:#94a3b8;font-size:0.78rem;">({{ vt.MAVT }})</span>
+                                        </div>
+                                        {% if vt.SoLuongDaXuat > 0 %}
+                                        <span class="pill pill-amber" style="margin-top: 0.15rem;">
+                                            Đã có trong phiếu: {{ "{:,}".format(vt.SoLuongDaXuat) }} (sẽ cộng dồn)
+                                        </span>
+                                        {% endif %}
+                                    </td>
+                                    <td>{{ vt.DVT }}</td>
+                                    <td class="num">
+                                        <span class="pill pill-green">{{ "{:,}".format(vt.Soluongton) }}</span>
+                                    </td>
+                                    <td class="num">
+                                        <input type="number" class="bulk-sl-input"
+                                            name="sl_{{ vt.MAVT }}" min="1" max="{{ vt.Soluongton }}" value="1"
+                                            oninput="onBulkInputChange(this)"
+                                            style="width: 90px; text-align: right;">
+                                    </td>
+                                    <td class="num">
+                                        <input type="text" inputmode="numeric" class="money-input bulk-dg-input"
+                                            name="dg_{{ vt.MAVT }}"
+                                            value="{{ '{:,.0f}'.format(vt.DonGiaGoiY).replace(',', '.') }}"
+                                            oninput="onBulkInputChange(this)"
+                                            style="width: 128px; text-align: right;">
+                                    </td>
+                                </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                    <p style="font-size: 0.78rem; color: #64748b; margin-top: 0.55rem;">
+                        Mẹo: Gõ trực tiếp số lượng hoặc đơn giá ở dòng nào thì dòng đó sẽ tự động được tích chọn. Toàn bộ danh sách sẽ được ghi nhận trong 1 giao tác (ACID) và có thể hoàn tác.
+                    </p>
+                    {% else %}
+                    <div class="empty-state">Hiện không còn vật tư nào có tồn kho lớn hơn 0 để xuất.</div>
+                    {% endif %}
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn" onclick="document.getElementById('bulkExportModal').close()">Hủy</button>
+                    <button type="submit" class="btn btn-primary" id="btnBulkExportSubmit" {% if not in_stock_materials %}disabled{% endif %}>
+                        Xuất các mặt hàng đã chọn
+                    </button>
+                </div>
+            </form>
+        </dialog>
         {% endif %}
 
         {% else %}
@@ -379,6 +539,117 @@
         document.getElementById('edit_hotenkh').focus();
     }
 
+    function setBulkExportError(msg) {
+        const box = document.getElementById('err_bulk_export');
+        if (!box) return;
+        if (msg) {
+            box.textContent = msg;
+            box.classList.add('show');
+        } else {
+            box.textContent = '';
+            box.classList.remove('show');
+        }
+    }
+
+    function updateBulkExportSummary() {
+        const rows = Array.from(document.querySelectorAll('#bulkExportTbody tr.bulk-item-row'));
+        let checkedCount = 0;
+        let visibleCount = 0;
+        let visibleChecked = 0;
+        rows.forEach(row => {
+            const cb = row.querySelector('.bulk-item-cb');
+            const isChecked = !!(cb && cb.checked);
+            row.classList.toggle('bulk-row-checked', isChecked);
+            if (isChecked) checkedCount++;
+            if (row.style.display !== 'none') {
+                visibleCount++;
+                if (isChecked) visibleChecked++;
+            }
+        });
+        const badge = document.getElementById('bulkSelectedBadge');
+        if (badge) {
+            badge.textContent = 'Đã chọn: ' + checkedCount + ' mặt hàng';
+            badge.className = checkedCount > 0 ? 'pill pill-green' : 'pill pill-gray';
+        }
+        const submitBtn = document.getElementById('btnBulkExportSubmit');
+        if (submitBtn) {
+            submitBtn.textContent = checkedCount > 0
+                ? 'Xuất ' + checkedCount + ' mặt hàng đã chọn'
+                : 'Xuất các mặt hàng đã chọn';
+        }
+        const selectAllCb = document.getElementById('bulkSelectAllVisible');
+        if (selectAllCb) {
+            selectAllCb.checked = visibleCount > 0 && visibleChecked === visibleCount;
+            selectAllCb.indeterminate = visibleChecked > 0 && visibleChecked < visibleCount;
+        }
+    }
+
+    function onBulkRowToggle(cb) {
+        setBulkExportError('');
+        updateBulkExportSummary();
+    }
+
+    function onBulkInputChange(inp) {
+        const row = inp.closest('tr.bulk-item-row');
+        if (row) {
+            const cb = row.querySelector('.bulk-item-cb');
+            if (cb && !cb.checked) cb.checked = true;
+        }
+        setBulkExportError('');
+        updateBulkExportSummary();
+    }
+
+    function filterBulkExportRows() {
+        const q = (document.getElementById('bulkExportFilter')?.value || '').trim().toLowerCase();
+        document.querySelectorAll('#bulkExportTbody tr.bulk-item-row').forEach(row => {
+            const match = !q || (row.dataset.search || '').includes(q);
+            row.style.display = match ? '' : 'none';
+        });
+        updateBulkExportSummary();
+    }
+
+    function toggleSelectAllVisibleBulk(masterCb) {
+        const checked = !!masterCb.checked;
+        document.querySelectorAll('#bulkExportTbody tr.bulk-item-row').forEach(row => {
+            if (row.style.display === 'none') return;
+            const cb = row.querySelector('.bulk-item-cb');
+            if (cb) cb.checked = checked;
+        });
+        setBulkExportError('');
+        updateBulkExportSummary();
+    }
+
+    function clearBulkExportSelection() {
+        document.querySelectorAll('#bulkExportTbody .bulk-item-cb').forEach(cb => {
+            cb.checked = false;
+        });
+        setBulkExportError('');
+        updateBulkExportSummary();
+    }
+
+    function openBulkExportModal() {
+        const modal = document.getElementById('bulkExportModal');
+        if (!modal) return;
+        const filterInput = document.getElementById('bulkExportFilter');
+        if (filterInput) {
+            filterInput.value = '';
+            filterBulkExportRows();
+        }
+        document.querySelectorAll('#bulkExportTbody tr.bulk-item-row').forEach(row => {
+            const cb = row.querySelector('.bulk-item-cb');
+            const sl = row.querySelector('.bulk-sl-input');
+            if (cb) cb.checked = false;
+            if (sl) sl.value = '1';
+        });
+        setBulkExportError('');
+        updateBulkExportSummary();
+        if (typeof window.bindMoneyInputs === 'function') {
+            window.bindMoneyInputs(modal);
+        }
+        modal.showModal();
+        if (filterInput) filterInput.focus();
+    }
+
     document.getElementById('mapx').addEventListener('input', validateMapx);
     document.getElementById('px_ngay').addEventListener('input', () => validatePxNgay('px_ngay', 'grp_px_ngay', 'err_px_ngay'));
     document.getElementById('hotenkh').addEventListener('input', () => validateHotenkh('hotenkh', 'grp_hotenkh', 'err_hotenkh'));
@@ -410,6 +681,52 @@
                 e.preventDefault();
                 document.getElementById(firstInvalid[1]).focus();
             }
+        });
+    }
+
+    const bulkExportForm = document.getElementById('bulkExportForm');
+    if (bulkExportForm) {
+        bulkExportForm.addEventListener('submit', function (e) {
+            const checkedRows = Array.from(document.querySelectorAll('#bulkExportTbody tr.bulk-item-row')).filter(row => {
+                const cb = row.querySelector('.bulk-item-cb');
+                return cb && cb.checked;
+            });
+            if (checkedRows.length === 0) {
+                e.preventDefault();
+                setBulkExportError('Vui lòng tích chọn ít nhất 1 mặt hàng cần xuất kho.');
+                return;
+            }
+            for (const row of checkedRows) {
+                const name = row.dataset.name || row.dataset.mavt;
+                const mavt = row.dataset.mavt || '';
+                const maxSl = parseInt(row.dataset.max || '0', 10);
+                const slInput = row.querySelector('.bulk-sl-input');
+                const dgInput = row.querySelector('.bulk-dg-input');
+                const slVal = Number(slInput ? slInput.value : 0);
+                const dgVal = typeof window.parseMoneyDots === 'function'
+                    ? window.parseMoneyDots(dgInput ? dgInput.value : '')
+                    : Number(dgInput ? dgInput.value : 0);
+
+                if (!Number.isInteger(slVal) || slVal <= 0) {
+                    e.preventDefault();
+                    setBulkExportError('Số lượng xuất của "' + name + '" (' + mavt + ') phải là số nguyên lớn hơn 0.');
+                    if (slInput) slInput.focus();
+                    return;
+                }
+                if (slVal > maxSl) {
+                    e.preventDefault();
+                    setBulkExportError('Mặt hàng "' + name + '" (' + mavt + ') chỉ còn tồn ' + maxSl + ', không thể xuất ' + slVal + '.');
+                    if (slInput) slInput.focus();
+                    return;
+                }
+                if (!Number.isFinite(dgVal) || dgVal <= 0) {
+                    e.preventDefault();
+                    setBulkExportError('Đơn giá xuất của "' + name + '" (' + mavt + ') phải lớn hơn 0.');
+                    if (dgInput) dgInput.focus();
+                    return;
+                }
+            }
+            setBulkExportError('');
         });
     }
 

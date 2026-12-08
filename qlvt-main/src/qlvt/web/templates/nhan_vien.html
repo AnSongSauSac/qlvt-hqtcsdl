@@ -202,7 +202,8 @@
 <script>
     const suggestedManv = "{{ suggested_manv }}";
     const defaultDob = "{{ max_dob[:4]|int - 6 }}-01-01";
-    const existingManvs = new Set({{ (existing_manvs or[]) | tojson }});
+    const existingManvs = new Set({{ (existing_manvs or []) | tojson }});
+    const IS_ADMIN_USER = "{{ 'true' if current_user.is_admin else 'false' }}" === 'true';
     const letterWordRegex = /^[\p{L}]+$/u;
     const addressValidCharsRegex = /^[\p{L}\p{N}\s,./\-()]+$/u;
     const hasLetterRegex = /\p{L}/u;
@@ -327,9 +328,7 @@
         row.classList.add('is-selected');
         saveRowSelection(row, 'manv');
 
-        const isAdminUser = {{ 'true' if current_user.is_admin else 'false' }
-    };
-    if (!isAdminUser) return;
+        if (!IS_ADMIN_USER) return;
 
     const d = row.dataset;
     const fullName = d.ho + ' ' + d.ten;
@@ -379,8 +378,7 @@
     }
 
     function openEmployeeModal() {
-        if (!{{ 'true' if current_user.is_admin else 'false' }
-    }) return;
+        if (!IS_ADMIN_USER) return;
     document.getElementById('empModalTitle').textContent = 'Thêm nhân viên mới';
     document.getElementById('emp_mode').value = 'create';
     const manvInput = document.getElementById('emp_manv');
@@ -399,8 +397,7 @@
     }
 
     function editSelectedEmployee() {
-        if (!{{ 'true' if current_user.is_admin else 'false' }
-    }) return;
+        if (!IS_ADMIN_USER) return;
     if (!selectedRow) return;
     const d = selectedRow.dataset;
     document.getElementById('empModalTitle').textContent = 'Cập nhật thông tin nhân viên';

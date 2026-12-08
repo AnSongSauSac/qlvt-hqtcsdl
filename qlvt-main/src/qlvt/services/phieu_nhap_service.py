@@ -70,17 +70,17 @@ class PhieuNhapService(UndoMixin):
         current_manv: Optional[int | str] = None,
         is_admin: bool = True,
     ) -> Tuple[bool, Optional[str]]:
-        """Kiểm tra nút xóa phiếu trên giao diện (quyền người lập/Admin và tồn kho đủ trừ)."""
+        """Kiểm tra nút xóa phiếu trên giao diện (quyền người lập/Admin và phiếu rỗng chưa có CTPN)."""
         can_mod, reason = self.check_modify_permission(
             receipt_row, current_manv=current_manv, is_admin=is_admin
         )
         if not can_mod:
             return False, reason
-        if int(receipt_row.get("CoTheXoaPhieu", 1)) == 0:
-            mat_hang = receipt_row.get("MatHangDaXuat") or "trong phiếu"
+        so_mh = int(receipt_row.get("SoMatHang") or 0)
+        if so_mh > 0 or int(receipt_row.get("CoTheXoaPhieu", 1)) == 0:
             return (
                 False,
-                f"Không thể xóa phiếu vì mặt hàng {mat_hang} đã được xuất kho (tồn hiện tại không đủ để trừ lại)",
+                f"Phiếu nhập đang có {so_mh} mặt hàng chi tiết — hãy xóa hết các dòng chi tiết trước khi xóa phiếu",
             )
         return True, None
 
@@ -201,31 +201,17 @@ class PhieuNhapService(UndoMixin):
         current_manv: Optional[int | str] = None,
         is_admin: bool = True,
     ) -> None:
-        """Gọi `dbo.SP_XoaPhieuNhap` xóa phiếu nhập (DB tự kiểm tra tồn kho đủ trừ trong 1 giao tác)."""
+        """Gọi `dbo.SP_XoaPhieuNhap` xóa đầu phiếu nhập rỗng (DB tự chặn nếu vẫn còn dòng CTPN)."""
         code = (mapn or "").strip().upper()
         old_pn = self.ensure_modifiable(code, current_manv=current_manv, is_admin=is_admin)
-        old_details = self.list_details(code)
 
         db.execute("EXEC dbo.SP_XoaPhieuNhap @MAPN = ?", (code,))
 
-        restore_steps: List[Tuple[str, Tuple[Any, ...]]] = [
-            (
-                "EXEC dbo.SP_ThemPhieuNhap @MAPN = ?, @NGAY = ?, @MasoDDH = ?, @MANV = ?",
-                (code, old_pn["NGAY"], old_pn["MasoDDH"], int(old_pn["MANV"])),
-            )
-        ]
-        for ct in old_details:
-            restore_steps.append(
-                (
-                    "EXEC dbo.SP_ThemCTPN @MAPN = ?, @MAVT = ?, @SOLUONG = ?, @DONGIA = ?",
-                    (code, ct["MAVT"], int(ct["SOLUONG"]), float(ct["DONGIA"])),
-                )
-            )
-
         self.undo_stack.append(
             UndoAction(
-                description=f"Khôi phục phiếu nhập đã xóa '{code}' (cộng trả lại tồn kho)",
-                steps=restore_steps,
+                sql="EXEC dbo.SP_ThemPhieuNhap @MAPN = ?, @NGAY = ?, @MasoDDH = ?, @MANV = ?",
+                params=(code, old_pn["NGAY"], old_pn["MasoDDH"], int(old_pn["MANV"])),
+                description=f"Khôi phục phiếu nhập đã xóa '{code}'",
                 target_id=code,
             )
         )
@@ -351,6 +337,62 @@ class PhieuNhapService(UndoMixin):
                     target_id=pn_code,
                 )
             )
+
+    def import_all_remaining(
+        self,
+        mapn: str,
+        current_manv: Optional[int | str] = None,
+        is_admin: bool = True,
+    ) -> Tuple[int, int]:
+        """
+        Gọi `dbo.SP_NhapToanBoTuDDH` sao chép tự động toàn bộ hàng còn thiếu từ ĐĐH
+        vào phiếu nhập trong 1 Giao tác duy nhất (kích hoạt Multi-row Trigger cộng tồn kho)
+        và lưu 1 bước Hoàn tác (Undo) gom toàn bộ các dòng vừa sao chép.
+        """
+        pn_code = (mapn or "").strip().upper()
+        receipt = self.ensure_modifiable(pn_code, current_manv=current_manv, is_admin=is_admin)
+
+        old_details_map = {
+            str(ct["MAVT"]).strip().upper(): ct for ct in self.list_details(pn_code)
+        }
+        remaining_items = self.list_available_items_for_order(receipt["MasoDDH"])
+
+        with db.session(autocommit=False) as conn:
+            cur = conn.cursor()
+            cur.execute("EXEC dbo.SP_NhapToanBoTuDDH @MAPN = ?", (pn_code,))
+            row = cur.fetchone()
+            so_mat_hang = int(row[0]) if row else len(remaining_items)
+            tong_so_luong = int(row[1]) if row else sum(int(i["SLConLai"]) for i in remaining_items)
+
+        undo_steps: List[Tuple[str, Tuple[Any, ...]]] = []
+        for item in remaining_items:
+            vt_code = str(item["MAVT"]).strip().upper()
+            if vt_code in old_details_map:
+                old_ct = old_details_map[vt_code]
+                undo_steps.append(
+                    (
+                        "EXEC dbo.SP_SuaCTPN @MAPN = ?, @MAVT = ?, @SOLUONG = ?, @DONGIA = ?",
+                        (pn_code, vt_code, int(old_ct["SOLUONG"]), float(old_ct["DONGIA"])),
+                    )
+                )
+            else:
+                undo_steps.append(
+                    (
+                        "EXEC dbo.SP_XoaCTPN @MAPN = ?, @MAVT = ?",
+                        (pn_code, vt_code),
+                    )
+                )
+
+        if undo_steps:
+            self.undo_stack.append(
+                UndoAction(
+                    description=f"Hoàn tác nhập nhanh toàn bộ {so_mat_hang} mặt hàng vào phiếu '{pn_code}'",
+                    steps=undo_steps,
+                    target_id=pn_code,
+                )
+            )
+
+        return so_mat_hang, tong_so_luong
 
 
 phieu_nhap_service = PhieuNhapService()

@@ -810,6 +810,7 @@ BEGIN
     DECLARE @MasoDDH NCHAR(8), @MaNV INT;
     DECLARE @NhaCC NVARCHAR(100), @NgayDatHang DATE, @HoTenNV NVARCHAR(60);
     DECLARE @TongSLDatDDH INT = 0, @TongSLDaNhapDDH INT = 0, @SoDongChuaDu INT = 0, @SoMatHangDDH INT = 0;
+    DECLARE @SoMatHang INT = 0;
     DECLARE @MatHangDaXuat NVARCHAR(60) = NULL;
 
     SELECT @MasoDDH = MasoDDH, @MaNV = MANV
@@ -826,6 +827,10 @@ BEGIN
     SELECT @HoTenNV = HO + N' ' + TEN
     FROM dbo.Nhanvien WITH (INDEX = PK_Nhanvien)
     WHERE MANV = @MaNV;
+
+    SELECT @SoMatHang = COUNT(1)
+    FROM dbo.CTPN WITH (INDEX = PK_CTPN)
+    WHERE MAPN = @MAPN;
 
     SELECT TOP 1 @MatHangDaXuat = vt.TENVT + N' (' + RTRIM(ctpn.MAVT) + N')'
     FROM dbo.CTPN ctpn WITH (INDEX = PK_CTPN)
@@ -857,7 +862,8 @@ BEGIN
         @HoTenNV AS HoTenNV,
         @TongSLDatDDH AS TongSLDatDDH,
         @TongSLDaNhapDDH AS TongSLDaNhapDDH,
-        CASE WHEN @MatHangDaXuat IS NULL THEN 1 ELSE 0 END AS CoTheXoaPhieu,
+        @SoMatHang AS SoMatHang,
+        CASE WHEN @SoMatHang = 0 THEN 1 ELSE 0 END AS CoTheXoaPhieu,
         @MatHangDaXuat AS MatHangDaXuat,
         CASE
             WHEN @TongSLDaNhapDDH = 0 THEN N'Chưa nhập'
@@ -1160,7 +1166,7 @@ BEGIN
 END;
 GO
 
--- 7. Xóa phiếu nhập kho (Kiểm tra đủ tồn kho trừ lại + Giao tác xóa CTPN & PhieuNhap)
+-- 7. Xóa phiếu nhập kho (Chỉ cho xóa phiếu rỗng chưa có CTPN; nếu có chi tiết phải xóa từng dòng trước)
 CREATE OR ALTER PROCEDURE dbo.SP_XoaPhieuNhap
     @MAPN NCHAR(8)
 AS
@@ -1168,7 +1174,7 @@ BEGIN
     SET NOCOUNT ON;
 
     DECLARE @Code NCHAR(8) = UPPER(LTRIM(RTRIM(ISNULL(@MAPN, N''))));
-    DECLARE @LoiMAVT NVARCHAR(10), @LoiTenVT NVARCHAR(30), @TonHienTai INT, @CanTru INT;
+    DECLARE @SoMatHang INT = 0;
 
     -- Bắt lỗi 1: Phiếu nhập phải tồn tại
     IF NOT EXISTS (SELECT 1 FROM dbo.PhieuNhap WITH (INDEX = PK_PhieuNhap) WHERE MAPN = @Code)
@@ -1177,21 +1183,17 @@ BEGIN
         RETURN;
     END;
 
-    -- Bắt lỗi 2: Kiểm tra từng mặt hàng trong phiếu có đủ tồn kho để trừ ngược lại không
-    SELECT TOP 1
-        @LoiMAVT = RTRIM(ctpn.MAVT),
-        @LoiTenVT = vt.TENVT,
-        @TonHienTai = vt.Soluongton,
-        @CanTru = ctpn.SOLUONG
-    FROM dbo.CTPN ctpn WITH (INDEX = PK_CTPN)
-    JOIN dbo.Vattu vt WITH (INDEX = PK_Vattu) ON ctpn.MAVT = vt.MAVT
-    WHERE ctpn.MAPN = @Code AND vt.Soluongton < ctpn.SOLUONG;
+    -- Bắt lỗi 2: Chỉ cho phép xóa phiếu nhập rỗng (phải xóa hết chi tiết CTPN trước)
+    SELECT @SoMatHang = COUNT(1)
+    FROM dbo.CTPN WITH (INDEX = PK_CTPN)
+    WHERE MAPN = @Code;
 
-    IF @LoiMAVT IS NOT NULL
+    IF @SoMatHang > 0
     BEGIN
+        DECLARE @CodeStrPN NVARCHAR(8) = RTRIM(@Code);
         RAISERROR(
-            N'Không thể xóa phiếu nhập ''%s'' vì mặt hàng %s (%s) đã xuất kho (Tồn hiện tại: %d, cần trừ lại: %d)!',
-            16, 1, @Code, @LoiMAVT, @LoiTenVT, @TonHienTai, @CanTru
+            N'Không thể xóa phiếu nhập ''%s'' vì đang có %d mặt hàng chi tiết! Vui lòng xóa hết các dòng chi tiết trong phiếu trước khi xóa đầu phiếu.',
+            16, 1, @CodeStrPN, @SoMatHang
         );
         RETURN;
     END;
@@ -1199,7 +1201,6 @@ BEGIN
     BEGIN TRY
         BEGIN TRANSACTION;
 
-        DELETE FROM dbo.CTPN WHERE MAPN = @Code;
         DELETE FROM dbo.PhieuNhap WHERE MAPN = @Code;
 
         COMMIT TRANSACTION;
@@ -1455,6 +1456,95 @@ BEGIN
 END;
 GO
 
+-- 11. Sao chép tự động toàn bộ hàng còn thiếu từ ĐĐH vào phiếu nhập (Set-based + Multi-row Trigger + 1 Giao tác)
+CREATE OR ALTER PROCEDURE dbo.SP_NhapToanBoTuDDH
+    @MAPN NCHAR(8)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @Code NCHAR(8) = UPPER(LTRIM(RTRIM(ISNULL(@MAPN, N''))));
+    DECLARE @DDH NCHAR(8);
+
+    -- Bắt lỗi 1: Phiếu nhập phải tồn tại
+    SELECT @DDH = MasoDDH
+    FROM dbo.PhieuNhap WITH (INDEX = PK_PhieuNhap)
+    WHERE MAPN = @Code;
+
+    IF @DDH IS NULL
+    BEGIN
+        RAISERROR(N'Phiếu nhập ''%s'' không tồn tại!', 16, 1, @Code);
+        RETURN;
+    END;
+
+    -- Gom toàn bộ các mặt hàng còn thiếu (SLConLai > 0) của đơn đặt hàng vào biến bảng
+    DECLARE @HangConThieu TABLE (
+        MAVT NCHAR(4) PRIMARY KEY,
+        SLConLai INT NOT NULL,
+        DonGiaDat FLOAT NOT NULL
+    );
+
+    INSERT INTO @HangConThieu (MAVT, SLConLai, DonGiaDat)
+    SELECT
+        ct.MAVT,
+        ct.SOLUONG - ISNULL(nhap.SLDaNhap, 0) AS SLConLai,
+        ct.DONGIA
+    FROM (
+        SELECT MAVT, SOLUONG, DONGIA
+        FROM dbo.CTDDH WITH (INDEX = PK_CTDDH)
+        WHERE MasoDDH = @DDH
+    ) ct
+    LEFT JOIN (
+        SELECT ctpn.MAVT, SUM(ctpn.SOLUONG) AS SLDaNhap
+        FROM (
+            SELECT MAPN FROM dbo.PhieuNhap WITH (INDEX = IX_PhieuNhap_MasoDDH)
+            WHERE MasoDDH = @DDH
+        ) pn
+        JOIN dbo.CTPN ctpn WITH (INDEX = PK_CTPN) ON pn.MAPN = ctpn.MAPN
+        GROUP BY ctpn.MAVT
+    ) nhap ON ct.MAVT = nhap.MAVT
+    WHERE ct.SOLUONG - ISNULL(nhap.SLDaNhap, 0) > 0;
+
+    -- Bắt lỗi 2: Đơn đặt hàng phải còn ít nhất 1 mặt hàng chưa nhập đủ
+    IF NOT EXISTS (SELECT 1 FROM @HangConThieu)
+    BEGIN
+        RAISERROR(N'Đơn đặt hàng ''%s'' đã được nhập đủ toàn bộ mặt hàng, không còn hàng thiếu để sao chép!', 16, 1, @DDH);
+        RETURN;
+    END;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        -- Bước 1: Cộng dồn phần còn thiếu cho các mặt hàng đã có sẵn trong phiếu nhập này
+        UPDATE ctpn
+        SET ctpn.SOLUONG = ctpn.SOLUONG + h.SLConLai
+        FROM dbo.CTPN ctpn
+        JOIN @HangConThieu h ON ctpn.MAVT = h.MAVT
+        WHERE ctpn.MAPN = @Code;
+
+        -- Bước 2: Chèn hàng loạt các mặt hàng chưa có trong phiếu nhập (kích hoạt Multi-row Trigger cộng tồn)
+        INSERT INTO dbo.CTPN (MAPN, MAVT, SOLUONG, DONGIA)
+        SELECT @Code, h.MAVT, h.SLConLai, h.DonGiaDat
+        FROM @HangConThieu h
+        WHERE NOT EXISTS (
+            SELECT 1 FROM dbo.CTPN ctpn WITH (INDEX = PK_CTPN)
+            WHERE ctpn.MAPN = @Code AND ctpn.MAVT = h.MAVT
+        );
+
+        COMMIT TRANSACTION;
+
+        SELECT
+            COUNT(1) AS SoMatHang,
+            ISNULL(SUM(SLConLai), 0) AS TongSoLuong
+        FROM @HangConThieu;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END;
+GO
+
 -- =============================================================================
 -- PHẦN C: PHIẾU XUẤT KHO & CHI TIẾT PHIẾU XUẤT (PhieuXuat - CTPX)
 -- =============================================================================
@@ -1512,6 +1602,7 @@ BEGIN
 
     DECLARE @MaNV INT;
     DECLARE @HoTenNV NVARCHAR(60);
+    DECLARE @SoMatHang INT = 0;
 
     SELECT @MaNV = MANV
     FROM dbo.PhieuXuat WITH (INDEX = PK_PhieuXuat)
@@ -1524,12 +1615,18 @@ BEGIN
     FROM dbo.Nhanvien WITH (INDEX = PK_Nhanvien)
     WHERE MANV = @MaNV;
 
+    SELECT @SoMatHang = COUNT(1)
+    FROM dbo.CTPX WITH (INDEX = PK_CTPX)
+    WHERE MAPX = @MAPX;
+
     SELECT
         RTRIM(MAPX) AS MAPX,
         NGAY,
         HOTENKH,
         MANV,
-        @HoTenNV AS HoTenNV
+        @HoTenNV AS HoTenNV,
+        @SoMatHang AS SoMatHang,
+        CASE WHEN @SoMatHang = 0 THEN 1 ELSE 0 END AS CoTheXoaPhieu
     FROM dbo.PhieuXuat WITH (INDEX = PK_PhieuXuat)
     WHERE MAPX = @MAPX;
 END;
@@ -1730,7 +1827,7 @@ BEGIN
 END;
 GO
 
--- 6. Xóa phiếu xuất kho (Giao tác xóa CTPX để Trigger hoàn trả tồn kho + xóa PhieuXuat)
+-- 6. Xóa phiếu xuất kho (Chỉ cho xóa phiếu rỗng chưa có CTPX; nếu có chi tiết phải xóa từng dòng trước)
 CREATE OR ALTER PROCEDURE dbo.SP_XoaPhieuXuat
     @MAPX NCHAR(8)
 AS
@@ -1738,6 +1835,7 @@ BEGIN
     SET NOCOUNT ON;
 
     DECLARE @Code NCHAR(8) = UPPER(LTRIM(RTRIM(ISNULL(@MAPX, N''))));
+    DECLARE @SoMatHang INT = 0;
 
     -- Bắt lỗi 1: Phiếu xuất phải tồn tại
     IF NOT EXISTS (SELECT 1 FROM dbo.PhieuXuat WITH (INDEX = PK_PhieuXuat) WHERE MAPX = @Code)
@@ -1746,10 +1844,24 @@ BEGIN
         RETURN;
     END;
 
+    -- Bắt lỗi 2: Chỉ cho phép xóa phiếu xuất rỗng (phải xóa hết chi tiết CTPX trước)
+    SELECT @SoMatHang = COUNT(1)
+    FROM dbo.CTPX WITH (INDEX = PK_CTPX)
+    WHERE MAPX = @Code;
+
+    IF @SoMatHang > 0
+    BEGIN
+        DECLARE @CodeStrPX NVARCHAR(8) = RTRIM(@Code);
+        RAISERROR(
+            N'Không thể xóa phiếu xuất ''%s'' vì đang có %d mặt hàng chi tiết! Vui lòng xóa hết các dòng chi tiết trong phiếu trước khi xóa đầu phiếu.',
+            16, 1, @CodeStrPX, @SoMatHang
+        );
+        RETURN;
+    END;
+
     BEGIN TRY
         BEGIN TRANSACTION;
 
-        DELETE FROM dbo.CTPX WHERE MAPX = @Code;
         DELETE FROM dbo.PhieuXuat WHERE MAPX = @Code;
 
         COMMIT TRANSACTION;
@@ -1935,6 +2047,142 @@ BEGIN
         WHERE MAPX = @Code AND MAVT = @VT;
 
         COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END;
+GO
+
+-- 10. Xuất nhanh nhiều mặt hàng cùng lúc vào phiếu xuất (OPENJSON + Set-based + Multi-row Trigger + 1 Giao tác)
+CREATE OR ALTER PROCEDURE dbo.SP_XuatNhieuMatHang
+    @MAPX NCHAR(8),
+    @DanhSachJSON NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @Code NCHAR(8) = UPPER(LTRIM(RTRIM(ISNULL(@MAPX, N''))));
+
+    -- Bắt lỗi 1: Phiếu xuất phải tồn tại
+    IF NOT EXISTS (SELECT 1 FROM dbo.PhieuXuat WITH (INDEX = PK_PhieuXuat) WHERE MAPX = @Code)
+    BEGIN
+        RAISERROR(N'Phiếu xuất ''%s'' không tồn tại!', 16, 1, @Code);
+        RETURN;
+    END;
+
+    -- Bắt lỗi 2: Chuỗi JSON danh sách mặt hàng phải hợp lệ
+    IF @DanhSachJSON IS NULL OR ISJSON(@DanhSachJSON) <> 1
+    BEGIN
+        RAISERROR(N'Danh sách mặt hàng xuất không hợp lệ!', 16, 1);
+        RETURN;
+    END;
+
+    DECLARE @DSRaw TABLE (
+        MAVT NCHAR(4) NOT NULL,
+        SOLUONG INT NULL,
+        DONGIA FLOAT NULL
+    );
+
+    INSERT INTO @DSRaw (MAVT, SOLUONG, DONGIA)
+    SELECT
+        UPPER(LTRIM(RTRIM(COALESCE(j.MAVT_U, j.MAVT_L, N'')))),
+        COALESCE(j.SOLUONG_U, j.SOLUONG_L),
+        COALESCE(j.DONGIA_U, j.DONGIA_L)
+    FROM OPENJSON(@DanhSachJSON) WITH (
+        MAVT_U NVARCHAR(10) '$.MAVT',
+        MAVT_L NVARCHAR(10) '$.mavt',
+        SOLUONG_U INT '$.SOLUONG',
+        SOLUONG_L INT '$.soluong',
+        DONGIA_U FLOAT '$.DONGIA',
+        DONGIA_L FLOAT '$.dongia'
+    ) j;
+
+    -- Bắt lỗi 3: Phải có ít nhất 1 mặt hàng và mọi dòng có SOLUONG > 0, DONGIA > 0
+    IF NOT EXISTS (SELECT 1 FROM @DSRaw)
+    BEGIN
+        RAISERROR(N'Vui lòng chọn ít nhất một mặt hàng để xuất kho!', 16, 1);
+        RETURN;
+    END;
+
+    IF EXISTS (SELECT 1 FROM @DSRaw WHERE MAVT = N'' OR SOLUONG IS NULL OR SOLUONG <= 0 OR DONGIA IS NULL OR DONGIA <= 0)
+    BEGIN
+        RAISERROR(N'Tất cả mặt hàng được chọn phải có Mã vật tư, Số lượng > 0 và Đơn giá > 0!', 16, 1);
+        RETURN;
+    END;
+
+    -- Gom nhóm trường hợp trùng MAVT trong cùng đợt xuất
+    DECLARE @DSXuat TABLE (
+        MAVT NCHAR(4) PRIMARY KEY,
+        SOLUONG INT NOT NULL,
+        DONGIA FLOAT NOT NULL
+    );
+
+    INSERT INTO @DSXuat (MAVT, SOLUONG, DONGIA)
+    SELECT MAVT, SUM(SOLUONG), MAX(DONGIA)
+    FROM @DSRaw
+    GROUP BY MAVT;
+
+    -- Bắt lỗi 4: Mọi mã vật tư phải tồn tại trong danh mục dbo.Vattu
+    DECLARE @LoiMAVT NVARCHAR(10), @LoiTenVT NVARCHAR(30), @TonHienTai INT, @YeuCau INT;
+
+    SELECT TOP 1 @LoiMAVT = RTRIM(ds.MAVT)
+    FROM @DSXuat ds
+    LEFT JOIN dbo.Vattu vt WITH (INDEX = PK_Vattu) ON ds.MAVT = vt.MAVT
+    WHERE vt.MAVT IS NULL;
+
+    IF @LoiMAVT IS NOT NULL
+    BEGIN
+        RAISERROR(N'Vật tư ''%s'' không tồn tại trong danh mục!', 16, 1, @LoiMAVT);
+        RETURN;
+    END;
+
+    -- Bắt lỗi 5: Kiểm tra đủ tồn kho cho TẤT CẢ mặt hàng trước khi xuất
+    SELECT TOP 1
+        @LoiMAVT = RTRIM(ds.MAVT),
+        @LoiTenVT = vt.TENVT,
+        @TonHienTai = vt.Soluongton,
+        @YeuCau = ds.SOLUONG
+    FROM @DSXuat ds
+    JOIN dbo.Vattu vt WITH (INDEX = PK_Vattu) ON ds.MAVT = vt.MAVT
+    WHERE ds.SOLUONG > vt.Soluongton;
+
+    IF @LoiMAVT IS NOT NULL
+    BEGIN
+        RAISERROR(
+            N'Số lượng tồn kho không đủ để xuất (Vật tư %s - %s hiện tồn: %d, yêu cầu xuất: %d)!',
+            16, 1, @LoiMAVT, @LoiTenVT, @TonHienTai, @YeuCau
+        );
+        RETURN;
+    END;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        -- Bước 1: Cộng dồn số lượng cho các mặt hàng đã có sẵn trong phiếu xuất này
+        UPDATE ctpx
+        SET ctpx.SOLUONG = ctpx.SOLUONG + ds.SOLUONG,
+            ctpx.DONGIA = ds.DONGIA
+        FROM dbo.CTPX ctpx
+        JOIN @DSXuat ds ON ctpx.MAVT = ds.MAVT
+        WHERE ctpx.MAPX = @Code;
+
+        -- Bước 2: Chèn hàng loạt các mặt hàng mới vào CTPX (kích hoạt Multi-row Trigger trừ tồn)
+        INSERT INTO dbo.CTPX (MAPX, MAVT, SOLUONG, DONGIA)
+        SELECT @Code, ds.MAVT, ds.SOLUONG, ds.DONGIA
+        FROM @DSXuat ds
+        WHERE NOT EXISTS (
+            SELECT 1 FROM dbo.CTPX ctpx WITH (INDEX = PK_CTPX)
+            WHERE ctpx.MAPX = @Code AND ctpx.MAVT = ds.MAVT
+        );
+
+        COMMIT TRANSACTION;
+
+        SELECT
+            COUNT(1) AS SoMatHang,
+            ISNULL(SUM(SOLUONG), 0) AS TongSoLuong
+        FROM @DSXuat;
     END TRY
     BEGIN CATCH
         IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;

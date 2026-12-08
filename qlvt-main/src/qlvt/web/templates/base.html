@@ -1012,8 +1012,14 @@
                 }
                 e.preventDefault();
                 pendingDeleteForm = form;
-                if (titleEl) titleEl.textContent = form.dataset.confirmTitle || 'Xác nhận xóa';
-                if (confirmBtn) confirmBtn.textContent = form.dataset.confirmBtn || 'Xác nhận xóa';
+                if (titleEl) {
+                    titleEl.textContent = form.dataset.confirmTitle || 'Xác nhận xóa';
+                    titleEl.style.color = form.dataset.confirmStyle === 'primary' ? 'var(--primary)' : 'var(--danger)';
+                }
+                if (confirmBtn) {
+                    confirmBtn.textContent = form.dataset.confirmBtn || 'Xác nhận xóa';
+                    confirmBtn.className = form.dataset.confirmStyle === 'primary' ? 'btn btn-primary' : 'btn btn-danger';
+                }
                 if (msgEl) msgEl.textContent = form.dataset.confirm;
                 if (hintEl) {
                     hintEl.textContent = form.dataset.confirmHint ||

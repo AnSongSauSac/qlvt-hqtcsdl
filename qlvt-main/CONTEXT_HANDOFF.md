@@ -27,12 +27,12 @@
    - `TRG_CTPX_CapNhatTonKho`: kiểm tra đủ tồn kho trước khi trừ, tự trừ/hoàn `Soluongton`.
    - `TRG_CTDDH_KiemTraRangBuoc` *(mới)*: chặn xóa/đổi `MAVT` dòng đã nhập kho và chặn sửa giảm `SOLUONG` đặt `<` tổng đã nhập.
    - `TRG_PhieuNhap_KiemTraNgay` *(mới)*: chặn đổi `MasoDDH` khi phiếu đã có `CTPN` và chặn `PhieuNhap.NGAY < DatHang.NGAY`.
-3. **`05_giao_dich_kho.sql`** *(đã viết lại toàn bộ 18 SP ghi dữ liệu và test 28/28 PASS)*:
+3. **`05_giao_dich_kho.sql`** *(đã viết lại toàn bộ 18 SP ghi dữ liệu + bổ sung 2 SP xử lý hàng loạt theo tập hợp)*:
    - Giữ nguyên các SP truy vấn + 5 kỹ thuật tối ưu (`WITH (INDEX = ...)`, chọn/chiếu trước kết sau, khử phép kết, biến đổi tương đương, thứ tự `AND/OR`).
    - Đưa toàn bộ **bắt lỗi nghiệp vụ tiếng Việt (`RAISERROR(..., 16, 1)`) + `BEGIN TRY ... BEGIN TRAN ... COMMIT / ROLLBACK`** vào tất cả SP:
      - **Đơn đặt hàng:** `SP_ThemDonDatHang`, `SP_SuaDonDatHang`, `SP_XoaDonDatHang`, `SP_ThemCTDDH`, `SP_SuaCTDDH`, `SP_XoaCTDDH`.
-     - **Phiếu nhập:** `SP_ThemPhieuNhap`, `SP_SuaPhieuNhap`, `SP_XoaPhieuNhap`, `SP_ThemCTPN`, `SP_SuaCTPN`, `SP_XoaCTPN`.
-     - **Phiếu xuất:** `SP_ThemPhieuXuat`, `SP_SuaPhieuXuat`, `SP_XoaPhieuXuat`, `SP_ThemCTPX`, `SP_SuaCTPX`, `SP_XoaCTPX`.
+     - **Phiếu nhập:** `SP_ThemPhieuNhap`, `SP_SuaPhieuNhap`, `SP_XoaPhieuNhap` *(chỉ cho xóa phiếu rỗng chưa có `CTPN`)*, `SP_ThemCTPN`, `SP_SuaCTPN`, `SP_XoaCTPN`, **`SP_NhapToanBoTuDDH`** *(sao chép tự động toàn bộ hàng còn thiếu từ ĐĐH bằng `INSERT...SELECT` trong 1 Transaction)*.
+     - **Phiếu xuất:** `SP_ThemPhieuXuat`, `SP_SuaPhieuXuat`, `SP_XoaPhieuXuat` *(chỉ cho xóa phiếu rỗng chưa có `CTPX`)*, `SP_ThemCTPX`, `SP_SuaCTPX`, `SP_XoaCTPX`, **`SP_XuatNhieuMatHang`** *(xuất nhanh nhiều mặt hàng bằng `OPENJSON` + `INSERT...SELECT` trong 1 Transaction)*.
 
 ### B. Tầng Backend Python (`qlvt-main/src/qlvt/`)
 - **`services/common.py`**: thêm `format_db_error(exc)` để trích đúng câu thông báo tiếng Việt từ `RAISERROR` của SQL Server (bỏ tiền tố ODBC kỹ thuật).
@@ -43,6 +43,7 @@
 - Đã xóa sạch toàn bộ nút **`Đóng`** thừa ở góc trên tất cả các modal trên toàn hệ thống (`dat_hang.html`, `phieu_nhap.html`, `phieu_xuat.html`, `accounts.html`, `nhan_vien.html`, `vat_tu.html`, `base.html`), chỉ giữ nút **`Hủy`**.
 - **`dat_hang.html` & `phieu_xuat.html`**: đồng bộ kiểm tra tên Nhà cung cấp / Khách hàng bằng JS ngay trong modal (không bị đóng form mất dữ liệu khi nhập sai như `123456`).
 - **`base.html`, `dat_hang.html`, `phieu_nhap.html`**: thiết kế lại cột **Tiến độ nhập / Lũy kế đơn** và phần tiến độ trên header đẹp hơn (`.pill` không xuống dòng, có thanh progress bar theo màu trạng thái, **không hiển thị chữ `%`** theo ý sinh viên).
+- **`phieu_nhap.html` & `phieu_xuat.html`** *(mới)*: bổ sung nút **⚡ Nhập tất cả hàng còn thiếu** (`POST /phieu-nhap/<mapn>/import-all`) và hộp thoại **⚡ Xuất nhiều mặt hàng** (`POST /phieu-xuat/<mapx>/add-details-bulk`) có tìm kiếm nhanh, chọn hàng loạt, bắt lỗi inline không đóng modal và hỗ trợ **Hoàn tác (Undo)** nguyên tử.
 
 ### D. Tài liệu & Tiện ích đã tạo
 - **`qlvt-main/HUONG_DAN_BAO_VE_GIAO_DICH_KHO.md`**: tài liệu ôn vấn đáp (3 lớp bảo vệ, bảng tra cứu 4 Trigger & 28 SP, 5 câu thầy hay hỏi xoáy).
